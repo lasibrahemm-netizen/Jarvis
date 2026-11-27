@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Jarvis</title>
+<style>
+:root{--bg:#eef1f5;--ink:#1b2340;--muted:#6b7490;--orb:#3b5bff;--listen:#e8452c;--speak:#12a37f;--card:#fff;--line:#d9dfea}
+@media (prefers-color-scheme:dark){:root{--bg:#10142a;--ink:#eef1f8;--muted:#98a1c0;--card:#1a2040;--line:#2b3460}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.5 "Avenir Next","Segoe UI",system-ui,sans-serif;display:flex;flex-direction:column;
+padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+header{padding:16px 20px 0;display:flex;justify-content:space-between;align-items:baseline;gap:12px}
+.tool{border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:10px;padding:4px 12px;font:inherit;font-size:14px;cursor:pointer}
+#status{flex:1;text-align:right}
+h1{font-size:18px;margin:0;font-weight:700;letter-spacing:-.01em}
+#status{color:var(--muted);font-size:14px}
+#log{flex:1;overflow-y:auto;padding:16px 20px;display:flex;flex-direction:column;gap:10px}
+.msg{max-width:85%;padding:10px 14px;border-radius:16px;background:var(--card);border:1px solid var(--line);overflow-wrap:anywhere}
+.msg.me{align-self:flex-end;background:var(--ink);color:var(--bg);border-color:var(--ink);border-bottom-right-radius:4px}
+.msg.bot{align-self:flex-start;border-bottom-left-radius:4px}
+.empty{margin:auto;text-align:center;color:var(--muted);max-width:260px}
+#live{min-height:24px;padding:0 20px;color:var(--muted);font-style:italic;text-align:center}
+#dock{display:flex;flex-direction:column;align-items:center;gap:14px;padding:8px 20px 18px}
+#orbwrap{position:relative;width:112px;height:112px}
+#orbwrap::before,#orbwrap::after{content:"";position:absolute;inset:0;border-radius:50%;background:var(--c,var(--orb));opacity:0;transition:opacity .2s}
+#orb{position:relative;width:100%;height:100%;border-radius:50%;border:0;background:var(--c,var(--orb));color:#fff;cursor:pointer;
+display:grid;place-items:center;box-shadow:0 8px 24px color-mix(in srgb,var(--c,var(--orb)) 45%,transparent);transition:background .2s,transform .1s}
+#orb:active{transform:scale(.95)}
+#orb:focus-visible{outline:3px solid var(--ink);outline-offset:4px}
+#orb svg{width:44px;height:44px}
+body[data-s=listening]{--c:var(--listen)}
+body[data-s=speaking]{--c:var(--speak)}
+body[data-s=thinking]{--c:var(--muted)}
+body[data-s=listening] #orbwrap::before,body[data-s=listening] #orbwrap::after,
+body[data-s=speaking] #orbwrap::before,body[data-s=speaking] #orbwrap::after{animation:ring 1.6s ease-out infinite}
+#orbwrap::after{animation-delay:.8s!important}
+@keyframes ring{0%{transform:scale(1);opacity:.35}100%{transform:scale(1.7);opacity:0}}
+@media (prefers-reduced-motion:reduce){#orbwrap::before,#orbwrap::after{animation:none!important}}
+.tools{display:flex;gap:8px}
+form{display:flex;gap:8px;width:100%;max-width:480px}
+input{flex:1;min-width:0;padding:11px 14px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink);font:inherit}
+form button{padding:0 16px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink);font:inherit;cursor:pointer}
+</style>
+</head>
+<body data-s="idle">
+<header><h1>Jarvis</h1><span id="status">Tap to talk</span></header>
+<main id="log" aria-live="polite"><p class="empty" id="empty">Tap the circle and talk to Jarvis. First time? Tap Key (top right) and paste your free Groq key.</p></main>
+<div id="live"></div>
+<div id="dock">
+  <div id="orbwrap"><button id="orb" aria-label="Talk">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+  </button></div>
+  <div class="tools"><button class="tool" id="keybtn">Key</button><button class="tool" id="voicebtn">Voice</button><button class="tool" id="clearbtn">Clear memory</button></div>
+  <form id="form"><input id="text" placeholder="Or type a message" autocomplete="off"><button>Send</button></form>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const synth = window.speechSynthesis;
+let rec, state = "idle";
+
+function setState(s, label){
+  state = s; document.body.dataset.s = s;
+  $("status").textContent = label || {idle:"Tap to talk",listening:"Listening…",thinking:"Thinking…",speaking:"Speaking… tap to stop"}[s];
+}
+function addMsg(who, text){
+  $("empty")?.remove();
+  const d = document.createElement("div");
+  d.className = "msg " + who; d.textContent = text;
+  $("log").appendChild(d); $("log").scrollTop = $("log").scrollHeight;
+}
+
+/* ---- Brain: Groq (free tier) ---- */
+const MODELS = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-20b"];
+const cleanKey = k => (k || "").replace(/[^\x21-\x7E]/g, "");
+const getKey = () => { try { return cleanKey(localStorage.getItem("groq_key")); } catch(e) { return ""; } };
+const store = {
+  get(k, d){ try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch(e) { return d; } },
+  set(k, v){ try { localStorage.setItem(k, JSON.stringify(v)); } catch(e) {} }
+};
+let chatLog = store.get("jv_hist", []);   // recent conversation
+let facts = store.get("jv_facts", []);    // things you told Jarvis to remember
+
+function systemPrompt(){
+  let p = "You are Jarvis, a friendly, quick-witted voice assistant. Your replies are spoken aloud, so keep them short (1-3 sentences), natural and conversational, plain text only, no lists, no markdown, no emojis. You remember the earlier conversation. Current date and time: " + new Date().toLocaleString() + ".";
+  if (facts.length) p += " Things the user asked you to remember: " + facts.join("; ") + ".";
+  return p;
+}
+function command(input){
+  const t = input.trim();
+  let m = t.match(/^(?:please )?(?:remember|note)(?: that)?[ ,]+(.+)/i);
+  if (m) { facts.push(m[1].replace(/[.!]+$/, "")); facts = facts.slice(-30); store.set("jv_facts", facts); return "Got it. I'll remember that."; }
+  if (/^(forget everything|clear (my )?memory|reset memory)[.!]*$/i.test(t)) { clearAll(); return "Done. My memory is wiped."; }
+  if (/^what do you (remember|know) about me\??$/i.test(t)) return facts.length ? "I remember: " + facts.join(". ") + "." : "You haven't asked me to remember anything yet.";
+  return null;
+}
+function clearAll(){ chatLog = []; facts = []; store.set("jv_hist", []); store.set("jv_facts", []); $("log").innerHTML = '<p class="empty" id="empty">Memory cleared. Tap the circle and talk to Jarvis.</p>'; }
+
+async function getReply(input){
+  const cmd = command(input);
+  if (cmd) return cmd;
+  const key = getKey();
+  if (!key) return "I need your Groq key first. Tap Key and paste it in.";
+  if (!key.startsWith("gsk_")) return "That key looks incomplete. It should start with gsk_. Tap Key and paste it again.";
+  let last = "";
+  for (const model of MODELS) {
+    try {
+      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: {"Content-Type":"application/json", "Authorization":"Bearer " + key},
+        body: JSON.stringify({model, max_tokens: 600, messages:[{role:"system", content: systemPrompt()}, ...chatLog.slice(-16), {role:"user", content: input}]})
+      });
+      if (res.status === 401) return "Groq rejected that key. Tap Key and paste it again.";
+      if (!res.ok) { last = model + " returned " + res.status; continue; }
+      const data = await res.json();
+      const text = (data.choices?.[0]?.message?.content || "").trim();
+      if (text) {
+        chatLog.push({role:"user", content: input}, {role:"assistant", content: text});
+        chatLog = chatLog.slice(-30); store.set("jv_hist", chatLog);
+        return text;
+      }
+      last = model + " returned an empty answer";
+    } catch (e) {
+      last = "network problem (" + (e.message || e) + ")";
+    }
+  }
+  return "Jarvis couldn't reach Groq: " + last + ".";
+}
+$("keybtn").onclick = () => {
+  const k = prompt("Paste your Groq API key (starts with gsk_). It stays on this device.", getKey());
+  if (k !== null) { try { localStorage.setItem("groq_key", cleanKey(k)); } catch(e) {} }
+};
+
+/* ---- Voice out (natural) ---- */
+let voices = [], unlocked = false;
+function loadVoices(){ voices = (synth ? synth.getVoices() : []).filter(v => /^en/i.test(v.lang)); }
+if (synth) { loadVoices(); synth.onvoiceschanged = loadVoices; }
+function bestVoice(){
+  const saved = store.get("jv_voice", "");
+  const pick = voices.find(v => v.name === saved);
+  if (pick) return pick;
+  const score = v => (/premium|enhanced|siri/i.test(v.name) ? 4 : 0) + (/natural|neural|online/i.test(v.name) ? 3 : 0)
+    + (/google/i.test(v.name) ? 2 : 0) + (v.lang === (navigator.language || "en-US") ? 1 : 0) + (v.localService ? 0 : 0.5);
+  return voices.slice().sort((a, b) => score(b) - score(a))[0];
+}
+function unlockSpeech(){
+  if (!synth || unlocked) return;
+  const u = new SpeechSynthesisUtterance(" "); u.volume = 0; synth.speak(u); unlocked = true;
+}
+function cleanForSpeech(t){
+  return t.replace(/```[\s\S]*?```/g, " ").replace(/[*_#`>~]/g, "").replace(/\[(.*?)\]\(.*?\)/g, "$1")
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, "").replace(/\s+/g, " ").trim();
+}
+let speakTimer;
+function stopSpeaking(){ clearTimeout(speakTimer); try { synth && synth.cancel(); } catch(e) {} }
+function doneSpeaking(){ clearTimeout(speakTimer); if (state === "speaking") setState("idle"); }
+function speak(text){
+  const clean = cleanForSpeech(text);
+  if (!synth || !clean) { setState("idle"); return; }
+  stopSpeaking();
+  const parts = clean.match(/[^.!?]+[.!?]*\s*/g) || [clean];
+  const v = bestVoice();
+  setState("speaking");
+  parts.forEach((p, i) => {
+    const u = new SpeechSynthesisUtterance(p.trim());
+    if (v) { u.voice = v; u.lang = v.lang; }
+    u.rate = 1.02; u.pitch = 1;
+    u.onend = () => { if (i === parts.length - 1) doneSpeaking(); };
+    u.onerror = () => doneSpeaking();
+    synth.speak(u);
+  });
+  // safety net: never stay stuck on "Speaking"
+  speakTimer = setTimeout(() => { stopSpeaking(); doneSpeaking(); }, clean.length * 95 + 4000);
+}
+setInterval(() => { if (state === "speaking" && synth && !synth.speaking && !synth.pending) doneSpeaking(); }, 700);
+$("voicebtn").onclick = () => {
+  unlockSpeech(); loadVoices();
+  if (!voices.length) { $("status").textContent = "No voices found on this device"; return; }
+  const cur = bestVoice();
+  const next = voices[(voices.indexOf(cur) + 1) % voices.length];
+  store.set("jv_voice", next.name);
+  $("status").textContent = "Voice: " + next.name;
+  synth.cancel();
+  const u = new SpeechSynthesisUtterance("Hi, I'm Jarvis. How does this voice sound?");
+  u.voice = next; u.lang = next.lang; synth.speak(u);
+};
+$("clearbtn").onclick = () => { if (confirm("Wipe Jarvis's memory of this conversation and everything you told him to remember?")) clearAll(); };
+
+/* ---- Turn handling ---- */
+async function handle(input){
+  input = input.trim(); if (!input) { setState("idle"); return; }
+  addMsg("me", input); setState("thinking");
+  try {
+    const reply = await getReply(input);
+    addMsg("bot", reply); speak(reply);
+  } catch (e) {
+    addMsg("bot", "Something went wrong. Try again."); setState("idle");
+  }
+}
+
+/* ---- Voice in ---- */
+function listen(){
+  if (!SR) { setState("idle", "Voice input not supported here. Use Chrome or Safari, or type."); return; }
+  synth && synth.cancel();
+  rec = new SR(); rec.lang = navigator.language || "en-US";
+  rec.interimResults = true; rec.continuous = false;
+  let finalText = "";
+  rec.onstart = () => { setState("listening"); $("live").textContent = ""; };
+  rec.onresult = e => {
+    let interim = "";
+    for (const r of e.results) { r.isFinal ? finalText += r[0].transcript : interim += r[0].transcript; }
+    $("live").textContent = finalText + interim;
+  };
+  rec.onerror = e => {
+    const msg = e.error === "not-allowed" ? "Microphone blocked. Allow mic access in your browser settings."
+              : e.error === "no-speech" ? "Didn't catch that. Tap and try again."
+              : "Mic error: " + e.error;
+    setState("idle", msg);
+  };
+  rec.onend = () => { $("live").textContent = ""; if (state === "listening") finalText ? handle(finalText) : setState("idle"); };
+  rec.start();
+}
+
+$("orb").onclick = () => {
+  unlockSpeech();
+  if (state === "speaking" || state === "thinking") { stopSpeaking(); setState("idle"); }
+  else if (state === "listening") rec.stop();
+  else listen();
+};
+$("form").onsubmit = e => { e.preventDefault(); unlockSpeech(); const v = $("text").value; $("text").value = ""; if (!v.trim()) return; if (state === "listening") rec.abort(); stopSpeaking(); setState("idle"); handle(v); };
+chatLog.forEach(m => addMsg(m.role === "user" ? "me" : "bot", m.content));
+</script>
+</body>
+</html>
